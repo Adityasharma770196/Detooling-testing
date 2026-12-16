@@ -7,12 +7,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string[]]$Tools = @(
-        "CrowdStrike",
-        "SCCM",
-        "SolarWinds",
-        "Commvault",
-        "Veeam",
-        "Qualys"
+        "VSCode"
 
     ),
     [string]$DryRun = "false",
