@@ -7,16 +7,14 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string[]]$Tools = @(
-        "Visual Studio Code"
+        "Microsoft Visual Studio Code (User)",
+        
 
     ),
     [string]$DryRun = "false",
     [string]$CrowdStrikeToken = "",
     [string]$CsUninstallToolPath = "",
     [string[]]$CustomScriptPaths = @(),
-    # Users/groups to remove from local Administrators (same as lusrmgr.msc -> Groups -> Administrators -> Remove)
-    # Example: @("testuser", "CONTOSO\svc_account")
-    [string[]]$AdminUsersToRemove = @(),
     [int]$UninstallTimeoutSeconds = 300,
     [ValidateSet("Table", "Json")]
     [string]$OutputFormat = "Table",
@@ -40,16 +38,8 @@ $CustomScriptPaths = @(
         Select-Object -Unique
 )
 
-$AdminUsersToRemove = @(
-    $AdminUsersToRemove |
-        ForEach-Object { $_ -split ',' } |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-        ForEach-Object { $_.Trim() } |
-        Select-Object -Unique
-)
-
-if ($Tools.Count -eq 0 -and $AdminUsersToRemove.Count -eq 0) {
-    Write-Error "Please provide at least one tool in -Tools or user in -AdminUsersToRemove."
+if ($Tools.Count -eq 0) {
+    Write-Error "Please provide at least one tool name in -Tools."
     exit 1
 }
 
@@ -497,97 +487,7 @@ foreach ($Tool in $Tools) {
 }
 
 # ==============================================================================
-# STEP 3: Remove Specified Users from Local Administrators Group (lusrmgr.msc)
-# ==============================================================================
-if ($AdminUsersToRemove.Count -gt 0) {
-    Write-StepLog "[$env:COMPUTERNAME] Checking local Administrators group for: $($AdminUsersToRemove -join ', ')"
-
-    # Read current Administrators members (fallback to net localgroup if Get-LocalGroupMember hits orphaned SIDs)
-    $adminMembers = @()
-    try {
-        if (Get-Command -Name "Get-LocalGroupMember" -ErrorAction SilentlyContinue) {
-            $adminMembers = @(Get-LocalGroupMember -Group "Administrators" -ErrorAction Stop | ForEach-Object { $_.Name })
-        }
-        else {
-            throw "LocalAccounts module unavailable"
-        }
-    }
-    catch {
-        $netOut = & net localgroup Administrators 2>$null
-        $inMembersSection = $false
-        foreach ($line in $netOut) {
-            $trimmedLine = $line.Trim()
-            if ($trimmedLine -match '^-+$') {
-                $inMembersSection = $true
-                continue
-            }
-            if ($inMembersSection) {
-                if ($trimmedLine -match '^The command completed' -or [string]::IsNullOrWhiteSpace($trimmedLine)) {
-                    if ($trimmedLine -match '^The command completed') { break }
-                    continue
-                }
-                $adminMembers += $trimmedLine
-            }
-        }
-    }
-
-    $hasRemoveCmd = [bool](Get-Command -Name "Remove-LocalGroupMember" -ErrorAction SilentlyContinue)
-
-    foreach ($targetUser in $AdminUsersToRemove) {
-        $normalizedTarget = $targetUser -replace '^\.\\', "$env:COMPUTERNAME\"
-        $matchedMembers = @(
-            $adminMembers | Where-Object {
-                if ($normalizedTarget -match '\\') {
-                    $_ -ieq $normalizedTarget
-                }
-                else {
-                    ($_ -ieq $normalizedTarget) -or ($_ -imatch "^[^\\]+\\$([regex]::Escape($normalizedTarget))$")
-                }
-            } | Select-Object -Unique
-        )
-
-        if ($matchedMembers.Count -eq 0) {
-            if (-not $IsJsonMode) {
-                $Results += Add-ResultRow -Tool "LocalAdminRemoval" -DisplayName $targetUser -Version "" -Method "LocalGroup:Administrators" -Status "NotFound" -ExitCode "" -Details "User not in local Administrators group."
-            }
-            continue
-        }
-
-        foreach ($member in $matchedMembers) {
-            if ($member -imatch '^NT AUTHORITY\\SYSTEM$') {
-                $Results += Add-ResultRow -Tool "LocalAdminRemoval" -DisplayName $member -Version "" -Method "LocalGroup:Administrators" -Status "Failed" -ExitCode "" -Details "Refusing to remove protected SYSTEM account."
-                continue
-            }
-
-            if ($IsDryRun) {
-                $Results += Add-ResultRow -Tool "LocalAdminRemoval" -DisplayName $member -Version "" -Method "LocalGroup:Administrators" -Status "WhatIf (Would Remove)" -ExitCode "" -Details "Remove $member from Administrators"
-            }
-            else {
-                Write-StepLog "[$env:COMPUTERNAME] Removing '$member' from local Administrators group..."
-                try {
-                    if ($hasRemoveCmd) {
-                        Remove-LocalGroupMember -Group "Administrators" -Member $member -Confirm:$false -ErrorAction Stop
-                        $exitCode = 0
-                    }
-                    else {
-                        $delOut = & net localgroup Administrators "$member" /delete 2>&1
-                        $exitCode = $LASTEXITCODE
-                        if ($exitCode -ne 0) {
-                            throw ($delOut -join " ")
-                        }
-                    }
-                    $Results += Add-ResultRow -Tool "LocalAdminRemoval" -DisplayName $member -Version "" -Method "LocalGroup:Administrators" -Status "Removed" -ExitCode $exitCode -Details "Removed from local Administrators group."
-                }
-                catch {
-                    $Results += Add-ResultRow -Tool "LocalAdminRemoval" -DisplayName $member -Version "" -Method "LocalGroup:Administrators" -Status "Failed" -ExitCode "" -Details $_.Exception.Message
-                }
-            }
-        }
-    }
-}
-
-# ==============================================================================
-# STEP 4: Output Results
+# STEP 3: Output Results
 # ==============================================================================
 if ($IsJsonMode) {
     $json = if ($Results.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject @($Results) -Depth 3 -Compress }
