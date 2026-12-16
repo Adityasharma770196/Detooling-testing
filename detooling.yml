@@ -2,37 +2,13 @@ name: Enterprise Detooling
 
 on:
   workflow_dispatch:
-    inputs:
-      tools:
-        description: "Tools to uninstall (comma-separated, leave blank for all 14 enterprise tools)"
-        required: false
-        default: ""
-        type: string
-      dry_run:
-        description: "true = Scan only (WhatIf), false = Actually uninstall"
-        required: false
-        default: false
-        type: boolean
-      resource_group:
-        description: "Azure Resource Group (targets all Windows VMs in this RG if server_list is empty)"
-        required: false
-        default: ""
-        type: string
-      server_list:
-        description: "Path to servers CSV file (e.g. .\\servers.csv)"
-        required: false
-        default: ".\\servers.csv"
-        type: string
-      custom_script_paths:
-        description: "Optional script paths to delete when 'Custom Scripts' is targeted"
-        required: false
-        default: ""
-        type: string
-      admin_users_to_remove:
-        description: "Optional comma-separated users/groups to remove from local Administrators (e.g. 'user1, CONTOSO\\svc_acc')"
-        required: false
-        default: ""
-        type: string
+    env:
+  INPUT_TOOLS: ""
+  INPUT_DRY_RUN: "false"
+  INPUT_RG: ""
+  INPUT_CSV: .\servers.csv
+  INPUT_SCRIPTS: ""
+  INPUT_ADMIN_USERS: ""
 
 permissions:
   id-token: write
