@@ -1,15 +1,12 @@
 # Detooling.ps1
 # Simple generic tool uninstaller for Windows servers.
-# - By default scans/uninstalls all 14 enterprise tool categories below.
-# - Pass -Tools "Tool1","Tool2" to uninstall any other tool without editing this script.
-# - Works both locally (.\Detooling.ps1 -WhatIf) and via Azure VM Run Command from detooling.yml.
+# - Pass -Tools "Tool1","Tool2" to uninstall any tool without editing this script.
+# - Works both locally (.\Detooling.ps1 -WhatIf) and via Azure VM Run Command.
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string[]]$Tools = @(
         "Microsoft Visual Studio Code (User)"
-        
-
     ),
     [string]$DryRun = "false",
     [string]$CrowdStrikeToken = "",
@@ -453,6 +450,33 @@ foreach ($Tool in $Tools) {
                     catch {
                         $Results += Add-ResultRow -Tool $Tool -DisplayName "Custom Script ($sp)" -Version "" -Method "Remove-Item" -Status "Failed" -ExitCode "" -Details $_.Exception.Message
                     }
+                }
+            }
+        }
+    }
+
+    # VS Code (System-wide + All User Profiles uninstaller fallback)
+    if ($Tool -match '(?i)(vs\s*code|visual\s*studio\s*code)' -and (-not $HandledTools.Contains($Tool))) {
+        $vsUninstallers = @(
+            "C:\Program Files\Microsoft VS Code\unins000.exe",
+            "C:\Program Files (x86)\Microsoft VS Code\unins000.exe"
+        )
+        Get-ChildItem -Path "C:\Users\*\AppData\Local\Programs\Microsoft VS Code\unins000.exe" -ErrorAction SilentlyContinue |
+            ForEach-Object { $vsUninstallers += $_.FullName }
+
+        foreach ($unins in ($vsUninstallers | Select-Object -Unique)) {
+            if (Test-Path -Path $unins) {
+                [void]$HandledTools.Add($Tool)
+                $vsArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+                if ($IsDryRun) {
+                    $Results += Add-ResultRow -Tool $Tool -DisplayName "Visual Studio Code ($unins)" -Version "" -Method "unins000.exe" -Status "WhatIf (Would Uninstall)" -ExitCode "" -Details "$unins $vsArgs"
+                }
+                else {
+                    Write-StepLog "[$env:COMPUTERNAME] Uninstalling VS Code via $unins..."
+                    Get-Process -Name "Code" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                    $res = Invoke-ProcessWithTimeout -FilePath $unins -ArgumentList $vsArgs -WaitMs $TimeoutMs
+                    $out = Get-StatusFromResult -ExitCode $res.ExitCode -TimedOut $res.TimedOut -ErrDetails $res.Details
+                    $Results += Add-ResultRow -Tool $Tool -DisplayName "Visual Studio Code ($unins)" -Version "" -Method "unins000.exe" -Status $out.Status -ExitCode $res.ExitCode -Details $out.Details
                 }
             }
         }
