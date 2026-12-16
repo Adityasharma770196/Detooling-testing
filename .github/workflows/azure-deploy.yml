@@ -1,29 +1,167 @@
-name: Azure OIDC Connection Test
+name: Enterprise Detooling
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
+    inputs:
+      tools:
+        description: "Tools to uninstall (comma-separated, leave blank for all 14 enterprise tools)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "true = Scan only (WhatIf), false = Actually uninstall"
+        required: false
+        default: true
+        type: boolean
+      resource_group:
+        description: "Azure Resource Group (targets all Windows VMs in this RG if server_list is empty)"
+        required: false
+        default: ""
+        type: string
+      server_list:
+        description: "Path to servers CSV file (e.g. .\\servers.csv)"
+        required: false
+        default: ".\\servers.csv"
+        type: string
+      custom_script_paths:
+        description: "Optional script paths to delete when 'Custom Scripts' is targeted"
+        required: false
+        default: ""
+        type: string
+      admin_users_to_remove:
+        description: "Optional comma-separated users/groups to remove from local Administrators (e.g. 'user1, CONTOSO\\svc_acc')"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   id-token: write
   contents: read
 
 jobs:
-  connect-and-run:
-    runs-on: ubuntu-latest
+  detool:
+    runs-on: windows-latest
+
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+    - name: 1. Checkout Repository
+      uses: actions/checkout@v4
 
-      - name: Login to Azure via OIDC
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    - name: 2. Azure Login (User-Assigned Managed Identity)
+      uses: azure/login@v2
+      with:
+        client-id: ${{ secrets.AZURE_CLIENT_ID }}
+        tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+        subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        enable-AzPSSession: true
 
-      - name: Verify Azure Subscription
-        run: |
-          az account show
-          az group list -o table
+    - name: 3. Run Detooling.ps1 on All Target Azure VMs
+      shell: powershell
+      env:
+        INPUT_TOOLS: ${{ inputs.tools }}
+        INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        INPUT_RG: ${{ inputs.resource_group }}
+        INPUT_CSV: ${{ inputs.server_list }}
+        INPUT_SCRIPTS: ${{ inputs.custom_script_paths }}
+        INPUT_ADMIN_USERS: ${{ inputs.admin_users_to_remove }}
+        CS_TOKEN: ${{ secrets.CROWDSTRIKE_TOKEN }}
+      run: |
+        Set-ExecutionPolicy Bypass -Scope Process -Force
+
+        $ctx = Get-AzContext
+        if (-not $ctx) { throw "Azure Login failed: AzContext is empty." }
+        Write-Host "Logged into Azure Subscription: $($ctx.Subscription.Name)" -ForegroundColor Cyan
+
+        # Step A: Get list of VMs (from servers.csv or Resource Group)
+        $vms = @()
+        if (-not [string]::IsNullOrWhiteSpace($env:INPUT_CSV) -and (Test-Path $env:INPUT_CSV)) {
+          foreach ($row in (Import-Csv $env:INPUT_CSV)) {
+            $name = @($row.ServerName, $row.Name, $row.ComputerName, $row.VMName | Where-Object { $_ })[0]
+            $rg   = @($row.ResourceGroup, $row.ResourceGroupName, $env:INPUT_RG | Where-Object { $_ })[0]
+            if ($name) { $vms += [PSCustomObject]@{ Name = $name.Trim(); RG = if ($rg) { $rg.Trim() } else { "" } } }
+          }
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_RG)) {
+          $vms = Get-AzVM -ResourceGroupName $env:INPUT_RG |
+            Where-Object { $_.StorageProfile.OsDisk.OsType -eq 'Windows' } |
+            ForEach-Object { [PSCustomObject]@{ Name = $_.Name; RG = $_.ResourceGroupName } }
+        }
+        else {
+          throw "Provide either servers.csv or resource_group input."
+        }
+
+        # Auto-find Resource Group if any VM in CSV is missing it
+        if ($vms | Where-Object { -not $_.RG }) {
+          $rgMap = @{}
+          Get-AzVM | ForEach-Object { $rgMap[$_.Name.ToLower()] = $_.ResourceGroupName }
+          foreach ($vm in $vms) {
+            if (-not $vm.RG -and $rgMap.ContainsKey($vm.Name.ToLower())) { $vm.RG = $rgMap[$vm.Name.ToLower()] }
+          }
+        }
+
+        # Step B: Build parameters to send to Detooling.ps1 on each VM
+        $vmParams = @{
+          DryRun       = $env:INPUT_DRY_RUN
+          OutputFormat = "Json"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TOOLS))       { $vmParams.Tools = $env:INPUT_TOOLS }
+        if (-not [string]::IsNullOrWhiteSpace($env:INPUT_SCRIPTS))     { $vmParams.CustomScriptPaths = $env:INPUT_SCRIPTS }
+        if (-not [string]::IsNullOrWhiteSpace($env:INPUT_ADMIN_USERS)) { $vmParams.AdminUsersToRemove = $env:INPUT_ADMIN_USERS }
+        if (-not [string]::IsNullOrWhiteSpace($env:CS_TOKEN))          { $vmParams.CrowdStrikeToken = $env:CS_TOKEN }
+
+        # Step C: Run Detooling.ps1 on all VMs in parallel using Azure VM Run Command
+        $jobs = @()
+        foreach ($vm in $vms) {
+          if (-not $vm.RG) {
+            Write-Warning "Skipping $($vm.Name): Resource Group not found."
+            continue
+          }
+          Write-Host "Starting detooling on $($vm.Name) ($($vm.RG))..."
+          $job = Invoke-AzVMRunCommand -ResourceGroupName $vm.RG -VMName $vm.Name -CommandId "RunPowerShellScript" -ScriptPath ".\Detooling.ps1" -Parameter $vmParams -AsJob
+          $jobs += [PSCustomObject]@{ VM = $vm.Name; Job = $job }
+        }
+
+        if ($jobs.Count -gt 0) { Wait-Job -Job ($jobs.Job) | Out-Null }
+
+        # Step D: Collect output from every VM and save CSV report
+        $requestedTools = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TOOLS)) {
+          $env:INPUT_TOOLS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+        } else {
+          @("CrowdStrike","SCCM","SolarWinds","ServiceNow","Idera","Oracle Enterprise Manager","IAutomate","Splunk","Ansible","Terraform","MyCloud","AI BOT","Custom Scripts","Commvault","Veeam")
+        }
+
+        $finalReport = @()
+        foreach ($entry in $jobs) {
+          try {
+            $res = Receive-Job -Job $entry.Job -ErrorAction Stop
+            $msg = ($res.Value | ForEach-Object { $_.Message }) -join "`n"
+            if ($msg -match 'DETOOL_JSON_START(.*?)DETOOL_JSON_END') {
+              $items = @($Matches[1] | ConvertFrom-Json)
+              $found = @()
+              foreach ($item in $items) {
+                $found += $item.Tool
+                $finalReport += $item
+              }
+              foreach ($t in $requestedTools) {
+                if ($found -notcontains $t) {
+                  $finalReport += [PSCustomObject]@{ Server = $entry.VM; Tool = $t; DisplayName = "Not Installed"; Version = ""; Method = ""; Status = "NotFound"; ExitCode = ""; Details = ""; Timestamp = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") }
+                }
+              }
+            }
+            else {
+              $finalReport += [PSCustomObject]@{ Server = $entry.VM; Tool = "All"; DisplayName = "Error"; Version = ""; Method = "AzureRunCommand"; Status = "Failed"; ExitCode = ""; Details = $msg; Timestamp = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") }
+            }
+          }
+          catch {
+            $finalReport += [PSCustomObject]@{ Server = $entry.VM; Tool = "All"; DisplayName = "Azure RunCommand Failed"; Version = ""; Method = "AzureRunCommand"; Status = "Failed"; ExitCode = ""; Details = $_.Exception.Message; Timestamp = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") }
+          }
+        }
+
+        New-Item -Path ".\Reports" -ItemType Directory -Force | Out-Null
+        $finalReport | Sort-Object Server, Tool | Export-Csv -Path ".\Reports\DetoolingReport.csv" -NoTypeInformation
+        $finalReport | Sort-Object Server, Tool | Format-Table Server, Tool, DisplayName, Status, ExitCode -AutoSize
+
+    - name: 4. Upload Report
+      uses: actions/upload-artifact@v4
+      with:
+        name: DetoolReports
+        path: Reports\
