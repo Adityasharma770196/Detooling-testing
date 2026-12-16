@@ -7,7 +7,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string[]]$Tools = @(
-        "VSCode"
+        "Visual Studio Code"
 
     ),
     [string]$DryRun = "false",
