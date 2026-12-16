@@ -7,7 +7,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string[]]$Tools = @(
-        "Microsoft Visual Studio Code (User)",
+        "Microsoft Visual Studio Code (User)"
         
 
     ),
