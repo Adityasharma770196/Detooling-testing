@@ -1,0 +1,55 @@
+flowchart LR
+    subgraph S1["1. Trigger & Auth (detooling.yml)"]
+        A1["workflow_dispatch\n+ global env defaults\n(INPUT_TOOLS, INPUT_DRY_RUN=false,\nINPUT_RG, INPUT_CSV, INPUT_SCRIPTS)"]
+        A2["actions/checkout@v4\n(Detooling.ps1 + servers.csv)"]
+        A3["azure/login@v2\n(OIDC id-token: write\n+ Managed Identity\nenable-AzPSSession: true)"]
+        A4["GitHub Secrets\n(AZURE_CLIENT_ID, TENANT_ID,\nSUB_ID, CROWDSTRIKE_TOKEN)"]
+        A1 --> A2 --> A3
+        A4 -.-> A3
+    end
+
+    subgraph S2["2. Inventory & Dispatch (windows-latest)"]
+        B1["Get-AzContext Check"]
+        B2["VM Discovery\nImport-Csv servers.csv\nOR Get-AzVM (Windows)"]
+        B3["Auto-Map Missing RG\nvia Get-AzVM"]
+        B4["Build $vmParams\n(DryRun, OutputFormat=Json,\nTools, Scripts, CS_TOKEN)"]
+        B5["Invoke-AzVMRunCommand\n-CommandId RunPowerShellScript\n-ScriptPath Detooling.ps1 -AsJob"]
+        B1 --> B2 --> B3 --> B4 --> B5
+    end
+
+    subgraph S3["3. Detooling.ps1: Step 1 (Registry Scan)"]
+        C1["Normalize -Tools &\nRefresh $env:Path\n(Machine + User)"]
+        C2["Check $IsDryRun\n(-WhatIf / DryRun)"]
+        C3["Scan Registry Hives\nHKLM 64-bit / WOW6432Node\nHKCU Uninstall"]
+        C4["Test-ToolMatch +\nGet-SearchTerms Aliases"]
+        C5["Stop-RelatedServices\n(e.g. Commvault Gx*)"]
+        C6["Priority Uninstall:\n1. MSI GUID (msiexec /x /qn)\n2. QuietUninstallString\n3. UninstallString (/S, /VERYSILENT, /silent)"]
+        C7["Invoke-ProcessWithTimeout\n(300s Kill Guard)"]
+        C1 --> C2 --> C3 --> C4 --> C5 --> C6 --> C7
+    end
+
+    subgraph S4["4. Detooling.ps1: Step 2 (Fallbacks & Output)"]
+        D1["SCCM: ccmsetup.exe /uninstall"]
+        D2["CrowdStrike: CsUninstallTool.exe\nor Package Cache WindowsSensor*.exe"]
+        D3["Oracle: emctl.bat stop\n-> AgentDeploy.bat -deinstall"]
+        D4["Ansible: pip uninstall\nTerraform: choco / Remove-Item"]
+        D5["VS Code: unins000.exe\n(Program Files + C:\Users\*)"]
+        D6["Custom Scripts: Remove-Item\nTasks: Unregister-ScheduledTask"]
+        D7["Output Wrapper\nDETOOL_JSON_START...END"]
+        D1 & D2 & D3 & D4 & D5 & D6 --> D7
+    end
+
+    subgraph S5["5. Aggregation & Report"]
+        E1["Wait-Job & Receive-Job\n(All Parallel VMs)"]
+        E2["Regex Extract JSON\n(DETOOL_JSON_START/END)"]
+        E3["Mark Missing Tools\nas 'NotFound'"]
+        E4["Export-Csv\n.\\Reports\\DetoolingReport.csv"]
+        E5["actions/upload-artifact@v4\n(DetoolReports)"]
+        E1 --> E2 --> E3 --> E4 --> E5
+    end
+
+    A3 --> B1
+    B5 -->|"Parallel Push"| C1
+    C7 -->|"Unhandled Tools"| D1
+    C7 --> D7
+    D7 -->|"JSON Stdout"| E1
