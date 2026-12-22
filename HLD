@@ -1,0 +1,44 @@
+flowchart LR
+    subgraph S1["1. Trigger & Configuration"]
+        direction TB
+        OP["Operator\n(Manual Dispatch Inputs:\nTools, DryRun, RG/CSV)"]
+        REPO["GitHub Repository\n(servers.csv + Detooling.ps1)"]
+        GHA["GitHub Actions\n(detooling.yml / azure-deploy.yml)"]
+        OP --> GHA
+        REPO --> GHA
+    end
+
+    subgraph S2["2. Passwordless Authentication (OIDC)"]
+        direction TB
+        OIDC["GitHub OIDC Token"]
+        ENTRA["Microsoft Entra ID\n(Token Exchange)"]
+        MI["User-Assigned Managed Identity\n(VM Contributor RBAC)"]
+        OIDC --> ENTRA --> MI
+    end
+
+    subgraph S3["3. Parallel Execution (Azure Run Command)"]
+        direction TB
+        ORCH["PowerShell Orchestrator\n(Invoke-AzVMRunCommand -AsJob)"]
+        VM1["Windows VM 1\n(Detooling.ps1)"]
+        VM2["Windows VM 2\n(Detooling.ps1)"]
+        VMN["Windows VM N\n(Detooling.ps1)"]
+        EXEC["Execution Flow per VM:\n1. Registry Scan (HKLM/HKCU)\n2. Special Fallbacks (SCCM/CrowdStrike)\n3. Service Stop & Silent Uninstall / DryRun"]
+        ORCH --> VM1
+        ORCH --> VM2
+        ORCH --> VMN
+        VM1 --> EXEC
+        VM2 --> EXEC
+        VMN --> EXEC
+    end
+
+    subgraph S4["4. Aggregation & Reporting"]
+        direction TB
+        JSON["Per-VM JSON Output\n(DETOOL_JSON_START/END)"]
+        MERGE["Runner Combines Results\n(Receive-Job + Normalize Missing)"]
+        CSV["DetoolingReport.csv\n(Uploaded to GitHub Artifacts)"]
+        JSON --> MERGE --> CSV
+    end
+
+    GHA --> OIDC
+    MI --> ORCH
+    EXEC --> JSON
